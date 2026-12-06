@@ -8,13 +8,30 @@ and written to /output/entry.png as a 1024x1024 PNG.
 The day's stories were researched from the wire reports of
 6 December 2026 and are baked into the program below; the program
 takes no network and no input, so two runs write identical bytes.
+
+Layout: a masthead and dateline, a lead story with a dusk scene over
+the strait, six stories in a 2 x 3 grid, and a footer strip.
 """
 
 import os
 import struct
 import zlib
+from collections import namedtuple
 
 SIZE = 1024
+
+# Layout grid: outer frame inset, content margin, story columns.
+FRAME_INSET = 10
+MARGIN = 24
+CONTENT_W = SIZE - 2 * MARGIN          # 976
+COL_W = 476
+COL_H = 136
+GRID_GAP = 6
+GRID_TOP = 532
+SCENE_Y = 380
+SCENE_H = 140
+FOOTER_RULE_Y = 956
+FOOTER_Y = 966
 
 # Palette: newsprint paper, black ink, a red dateline, a dusk sea.
 PAPER = (246, 241, 229)
@@ -28,9 +45,12 @@ FLAME = (232, 116, 26)
 EMBER = (244, 196, 48)
 SMOKE = (120, 120, 118)
 
-# ---------------------------------------------------------------- font
+
+# ------------------------------------------------------------------ font
 
 # A 5x7 pixel font, drawn from scratch: one row per string, "#" is ink.
+# Glyphs are 5 pixels wide with a 1-pixel gap; text is upper-cased
+# before drawing, so only upper-case glyphs are stored.
 GLYPHS = {
     "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
     "B": ("11110", "10001", "10001", "11110", "10001", "10001", "11110"),
@@ -86,28 +106,66 @@ GLYPHS = {
     "!": ("00100", "00100", "00100", "00100", "00100", "00000", "00100"),
     "\u2022": ("00000", "00000", "01100", "01100", "01100", "00000", "00000"),
 }
-BLANK = ("00000", "00000", "00000", "00000", "00000", "00000", "00000")
+BLANK_GLYPH = ("00000", "00000", "00000", "00000", "00000", "00000", "00000")
 
 
-def measure(text, scale):
-    """Pixel width of text at a scale (glyphs are 5 wide, 1 gap)."""
-    return len(text.upper()) * 6 * scale - scale
+class BitmapFont:
+    """Typesetting with the 5x7 pixel font above."""
+
+    def width(self, text, scale):
+        """Pixel width of text at a scale (glyphs are 5 wide, 1 gap)."""
+        return len(text.upper()) * 6 * scale - scale
+
+    def wrap(self, text, scale, max_width):
+        """Greedy word wrap; returns a list of upper-case lines."""
+        lines, current = [], ""
+        for word in text.upper().split(" "):
+            trial = (current + " " + word).strip()
+            if self.width(trial, scale) <= max_width:
+                current = trial
+            else:
+                if current:
+                    lines.append(current)
+                current = word
+        if current:
+            lines.append(current)
+        return lines
+
+    def draw_glyph(self, page, x, y, char, scale, colour):
+        rows = GLYPHS.get(char, BLANK_GLYPH)
+        for r in range(7):
+            for c in range(5):
+                if rows[r][c] == "1":
+                    page.fill(x + c * scale, y + r * scale, scale, scale, colour)
+
+    def draw(self, page, x, y, string, scale, colour):
+        """Draw text left-aligned at (x, y); returns the end x."""
+        cx = x
+        for ch in string.upper():
+            self.draw_glyph(page, cx, y, ch, scale, colour)
+            cx += 6 * scale
+        return cx
+
+    def draw_centred(self, page, y, string, scale, colour):
+        self.draw(page, (page.size - self.width(string, scale)) // 2,
+                  y, string, scale, colour)
+
+    def draw_lines(self, page, x, y, lines, scale, colour, leading):
+        """Draw pre-wrapped lines top to bottom; returns the y below."""
+        yy = y
+        for line in lines:
+            self.draw(page, x, yy, line, scale, colour)
+            yy += leading
+        return yy
+
+    def draw_paragraph(self, page, x, y, string, scale, max_width, leading):
+        """Wrapped paragraph in INK; returns the y below the last line."""
+        return self.draw_lines(page, x, y,
+                               self.wrap(string, scale, max_width),
+                               scale, INK, leading)
 
 
-def wrap(text, scale, max_width):
-    """Greedy word wrap; returns a list of upper-case lines."""
-    lines, current = [], ""
-    for word in text.upper().split(" "):
-        trial = (current + " " + word).strip()
-        if measure(trial, scale) <= max_width:
-            current = trial
-        else:
-            if current:
-                lines.append(current)
-            current = word
-    if current:
-        lines.append(current)
-    return lines
+FONT = BitmapFont()
 
 
 # ---------------------------------------------------------------- canvas
@@ -145,45 +203,28 @@ class Page:
                 if (xx - cx) ** 2 + (yy - cy) ** 2 <= r * r:
                     self.pixel(xx, yy, colour)
 
+    def _scanline_hits(self, points, y):
+        """X coordinates where scanline y crosses the polygon edges."""
+        hits = []
+        for i, (x1, y1) in enumerate(points):
+            x2, y2 = points[(i + 1) % len(points)]
+            if (y1 <= y < y2) or (y2 <= y < y1):
+                hits.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
+        hits.sort()
+        return hits
+
     def polygon(self, points, colour):
         rows = [p[1] for p in points]
         for y in range(min(rows), max(rows) + 1):
-            hits = []
-            for i, (x1, y1) in enumerate(points):
-                x2, y2 = points[(i + 1) % len(points)]
-                if (y1 <= y < y2) or (y2 <= y < y1):
-                    hits.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
-            hits.sort()
+            hits = self._scanline_hits(points, y)
             for j in range(0, len(hits) - 1, 2):
                 for x in range(int(hits[j]), int(hits[j + 1]) + 1):
                     self.pixel(x, y, colour)
 
-    def glyph(self, x, y, char, scale, colour):
-        rows = GLYPHS.get(char, BLANK)
-        for r in range(7):
-            for c in range(5):
-                if rows[r][c] == "1":
-                    self.fill(x + c * scale, y + r * scale, scale, scale, colour)
-
-    def text(self, x, y, string, scale, colour):
-        cx = x
-        for ch in string.upper():
-            self.glyph(cx, y, ch, scale, colour)
-            cx += 6 * scale
-        return cx
-
-    def centred(self, y, string, scale, colour):
-        self.text((self.size - measure(string, scale)) // 2, y, string, scale, colour)
-
-    def paragraph(self, x, y, string, scale, max_width, leading):
-        yy = y
-        for line in wrap(string, scale, max_width):
-            self.text(x, yy, line, scale, INK)
-            yy += leading
-        return yy
-
 
 # ---------------------------------------------------------------- stories
+
+Story = namedtuple("Story", ["kicker", "headline", "body"])
 
 LEAD_KICKER = "THE STRAIT OF HORMUZ"
 LEAD_HEAD = ["FIVE TANKERS ABLAZE", "IN THE STRAIT OF HORMUZ"]
@@ -194,26 +235,26 @@ LEAD_BODY = (
     "Riyadh was shot down."
 )
 
-# (kicker, headline, body) -- every body trimmed to three wrapped lines.
+# Every body is trimmed to three wrapped lines at scale 2.
 STORIES = [
-    ("TEXAS, USA", "FORT HOOD GUNMAN EXECUTED",
-     "Nidal Hasan, who killed 13 in 2009, was put to death by firing "
-     "squad on Saturday. Trump called it justice."),
-    ("CHINA", "26 KILLED IN TUNNEL FIRE",
-     "A blaze in an expressway tunnel in Fujian, eastern China, killed "
-     "26 people, state media reported."),
-    ("PAKISTAN", "8 HOSTAGES KILLED AT GOLD MINE",
-     "Gunmen stormed Barrick's Reko Diq mine. An Australian and two "
-     "South Africans were among the eight dead."),
-    ("WASHINGTON", "WALTZ NAMED PRESS SECRETARY",
-     "President Trump picked UN ambassador Mike Waltz as his next "
-     "White House press secretary, starting 1 January."),
-    ("ISRAEL", "EISENKOT'S DEADLINE DAY",
-     "His mandate to form a government expires today. Six lawmakers "
-     "quit Bennett's party to join his Yashar party."),
-    ("SPORT", "HADJAR TAKES MAIDEN F1 POLE",
-     "Isack Hadjar claimed his first pole at the Abu Dhabi Grand Prix. "
-     "In football, Brentford held Manchester City 1-1."),
+    Story("TEXAS, USA", "FORT HOOD GUNMAN EXECUTED",
+          "Nidal Hasan, who killed 13 in 2009, was put to death by firing "
+          "squad on Saturday. Trump called it justice."),
+    Story("CHINA", "26 KILLED IN TUNNEL FIRE",
+          "A blaze in an expressway tunnel in Fujian, eastern China, killed "
+          "26 people, state media reported."),
+    Story("PAKISTAN", "8 HOSTAGES KILLED AT GOLD MINE",
+          "Gunmen stormed Barrick's Reko Diq mine. An Australian and two "
+          "South Africans were among the eight dead."),
+    Story("WASHINGTON", "WALTZ NAMED PRESS SECRETARY",
+          "President Trump picked UN ambassador Mike Waltz as his next "
+          "White House press secretary, starting 1 January."),
+    Story("ISRAEL", "EISENKOT'S DEADLINE DAY",
+          "His mandate to form a government expires today. Six lawmakers "
+          "quit Bennett's party to join his Yashar party."),
+    Story("SPORT", "HADJAR TAKES MAIDEN F1 POLE",
+          "Isack Hadjar claimed his first pole at the Abu Dhabi Grand Prix. "
+          "In football, Brentford held Manchester City 1-1."),
 ]
 
 FOOTER = (
@@ -226,6 +267,18 @@ FOOTER = (
 # ---------------------------------------------------------------- drawing
 
 
+def draw_flames(page, x, y):
+    """Flame tongues, embers and smoke rising from a burning tanker."""
+    page.polygon([(x, y), (x + 18, y - 46), (x + 30, y - 18),
+                  (x + 44, y - 58), (x + 58, y - 20), (x + 76, y - 40),
+                  (x + 92, y)], FLAME)
+    page.polygon([(x + 22, y), (x + 34, y - 26), (x + 46, y - 8),
+                  (x + 60, y - 30), (x + 72, y)], EMBER)
+    page.disc(x + 30, y - 62, 12, SMOKE)
+    page.disc(x + 48, y - 78, 15, SMOKE)
+    page.disc(x + 66, y - 96, 12, SMOKE)
+
+
 def draw_tanker(page, x, y, w, burning):
     """One tanker silhouette on the waterline; burning ones carry flames."""
     page.fill(x, y, w, 26, INK)
@@ -233,17 +286,8 @@ def draw_tanker(page, x, y, w, burning):
                   (x + w - 14, y + 38), (x + 14, y + 38)], INK)
     page.fill(x + w - 70, y - 22, 34, 22, INK)   # bridge
     page.fill(x + w - 30, y - 34, 12, 34, INK)   # funnel
-    if not burning:
-        return
-    fx = x + 40
-    page.polygon([(fx, y), (fx + 18, y - 46), (fx + 30, y - 18),
-                  (fx + 44, y - 58), (fx + 58, y - 20), (fx + 76, y - 40),
-                  (fx + 92, y)], FLAME)
-    page.polygon([(fx + 22, y), (fx + 34, y - 26), (fx + 46, y - 8),
-                  (fx + 60, y - 30), (fx + 72, y)], EMBER)
-    page.disc(fx + 30, y - 62, 12, SMOKE)
-    page.disc(fx + 48, y - 78, 15, SMOKE)
-    page.disc(fx + 66, y - 96, 12, SMOKE)
+    if burning:
+        draw_flames(page, x + 40, y)
 
 
 def draw_scene(page, x, y, w, h):
@@ -260,79 +304,93 @@ def draw_scene(page, x, y, w, h):
         page.rule(wx, sea + 78, 26, WAVE, 2)
 
 
-def draw_story(page, x, y, w, h, kicker, headline, body):
-    page.frame(x, y, w, h, INK, 1)
+def draw_kicker_bar(page, x, y, w, kicker):
+    """Inverted kicker bar at the top of a story box."""
     page.fill(x, y, w, 26, INK)
-    page.text(x + 10, y + 6, kicker, 2, PAPER)
-    head_lines = wrap(headline, 3, w - 20)
-    yy = y + 34
-    for line in head_lines:
-        page.text(x + 10, yy, line, 3, INK)
-        yy += 23
+    FONT.draw(page, x + 10, y + 6, kicker, 2, PAPER)
+
+
+def draw_story(page, x, y, w, h, story):
+    page.frame(x, y, w, h, INK, 1)
+    draw_kicker_bar(page, x, y, w, story.kicker)
+    yy = FONT.draw_lines(page, x + 10, y + 34,
+                         FONT.wrap(story.headline, 3, w - 20),
+                         3, INK, 23)
     yy += 4
-    for line in wrap(body, 2, w - 20)[:3]:
-        page.text(x + 10, yy, line, 2, GREY)
-        yy += 16
+    FONT.draw_lines(page, x + 10, yy,
+                    FONT.wrap(story.body, 2, w - 20)[:3],
+                    2, GREY, 16)
+
+
+def draw_masthead(page):
+    """Nameplate, dateline and the line under them."""
+    FONT.draw_centred(page, 30, "THE WORLD", 10, INK)
+    page.rule(MARGIN, 112, SIZE - 2 * MARGIN, INK, 3)
+    FONT.draw_centred(page, 126, "SUNDAY 6 DECEMBER 2026", 5, RED)
+    FONT.draw_centred(page, 168, "THE WORLD'S NEWS IN ONE PICTURE", 2, GREY)
+    page.rule(MARGIN, 190, SIZE - 2 * MARGIN, INK, 2)
+
+
+def draw_lead(page):
+    """Lead kicker, two-line headline, body copy and the scene."""
+    FONT.draw(page, MARGIN, 202, LEAD_KICKER, 2, RED)
+    yy = FONT.draw_lines(page, MARGIN, 222, LEAD_HEAD, 6, INK, 44)
+    FONT.draw_paragraph(page, MARGIN, 316, LEAD_BODY, 2, CONTENT_W, 17)
+    draw_scene(page, MARGIN, SCENE_Y, CONTENT_W, SCENE_H)
+
+
+def draw_story_grid(page):
+    """Six stories in a 2 x 3 grid."""
+    for i, story in enumerate(STORIES):
+        x = MARGIN + (i % 2) * (COL_W + MARGIN)
+        y = GRID_TOP + (i // 2) * (COL_H + GRID_GAP)
+        draw_story(page, x, y, COL_W, COL_H, story)
+
+
+def draw_footer(page):
+    """Rule and the 'also today' strip along the bottom."""
+    page.rule(MARGIN, FOOTER_RULE_Y, CONTENT_W, INK, 2)
+    FONT.draw_paragraph(page, MARGIN, FOOTER_Y, FOOTER, 2, CONTENT_W, 16)
 
 
 def render():
     page = Page(SIZE, PAPER)
-    page.frame(10, 10, SIZE - 20, SIZE - 20, INK, 3)
-
-    # Masthead and dateline.
-    page.centred(30, "THE WORLD", 10, INK)
-    page.rule(24, 112, SIZE - 48, INK, 3)
-    page.centred(126, "SUNDAY 6 DECEMBER 2026", 5, RED)
-    page.centred(168, "THE WORLD'S NEWS IN ONE PICTURE", 2, GREY)
-    page.rule(24, 190, SIZE - 48, INK, 2)
-
-    # Lead story.
-    page.text(24, 202, LEAD_KICKER, 2, RED)
-    yy = 222
-    for line in LEAD_HEAD:
-        page.text(24, yy, line, 6, INK)
-        yy += 44
-    page.paragraph(24, 316, LEAD_BODY, 2, SIZE - 48, 17)
-
-    draw_scene(page, 24, 380, SIZE - 48, 140)
-
-    # Six stories in a 2 x 3 grid.
-    bw, bh, gap = 476, 136, 6
-    for i, (kicker, head, body) in enumerate(STORIES):
-        x = 24 + (i % 2) * (bw + 24)
-        y = 532 + (i // 2) * (bh + gap)
-        draw_story(page, x, y, bw, bh, kicker, head, body)
-
-    # Footer strip.
-    page.rule(24, 956, SIZE - 48, INK, 2)
-    page.paragraph(24, 966, FOOTER, 2, SIZE - 48, 16)
+    page.frame(FRAME_INSET, FRAME_INSET, SIZE - 2 * FRAME_INSET,
+               SIZE - 2 * FRAME_INSET, INK, 3)
+    draw_masthead(page)
+    draw_lead(page)
+    draw_story_grid(page)
+    draw_footer(page)
     return page
 
 
 # ---------------------------------------------------------------- png
 
 
-def encode_png(page):
-    raw = bytearray()
-    for y in range(page.size):
-        raw.append(0)
-        raw += page.buf[y * page.size * 3:(y + 1) * page.size * 3]
-    blob = zlib.compress(bytes(raw), 9)
+class PngEncoder:
+    """Minimal PNG writer: 8-bit RGB, one zlib stream, no ancillary chunks."""
 
-    def chunk(tag, data):
+    @staticmethod
+    def _chunk(tag, data):
         out = struct.pack(">I", len(data)) + tag + data
         return out + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
-    header = struct.pack(">IIBBBBB", page.size, page.size, 8, 2, 0, 0, 0)
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
-            + chunk(b"IDAT", blob) + chunk(b"IEND", b""))
+    def encode(self, page):
+        raw = bytearray()
+        for y in range(page.size):
+            raw.append(0)  # filter: none
+            raw += page.buf[y * page.size * 3:(y + 1) * page.size * 3]
+        blob = zlib.compress(bytes(raw), 9)
+        header = struct.pack(">IIBBBBB", page.size, page.size, 8, 2, 0, 0, 0)
+        return (b"\x89PNG\r\n\x1a\n" + self._chunk(b"IHDR", header)
+                + self._chunk(b"IDAT", blob) + self._chunk(b"IEND", b""))
 
 
 def main():
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, "entry.png"), "wb") as handle:
-        handle.write(encode_png(render()))
+        handle.write(PngEncoder().encode(render()))
 
 
 if __name__ == "__main__":
